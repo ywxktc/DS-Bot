@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { createContext, runInContext, runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
@@ -361,4 +363,89 @@ test('check-packed model-choice selector matches real DeepView ModelChoiceTail o
   for (const btn of setupBtns) {
     assert.doesNotMatch(btn, /\baria-label=/, 'setup choice buttons must not match [aria-label] model selector')
   }
+})
+
+test('freePorts holds probe sockets simultaneously so debug ports never self-collide and cleans up on error', async () => {
+  assert.match(source, /\[port,\s*mainPort\]\s*=\s*await\s+freePorts\(2\)/u)
+  const portHelpersSource = source.slice(
+    source.indexOf('async function freePorts('),
+    source.indexOf('\n// The Host goes on'),
+  )
+  const { freePorts, createBindFailureWatcher, appPage } = runInNewContext(
+    `${portHelpersSource}\n({ freePorts, createBindFailureWatcher, appPage })`,
+    { createServer, fetch: async () => { throw new Error('unused') }, sleep, Date },
+  )
+
+  const ports = await freePorts(4)
+  assert.equal(ports.length, 4)
+  assert.equal(new Set(ports).size, 4, 'all allocated ports must be strictly distinct')
+  for (const p of ports) {
+    assert.ok(Number.isInteger(p) && p > 0 && p <= 65535, `valid port: ${String(p)}`)
+    // Verify each probe server was closed before freePorts resolved.
+    const probe = createServer()
+    await new Promise((done, reject) => {
+      probe.once('error', reject)
+      probe.listen(p, '127.0.0.1', done)
+    })
+    await new Promise((done, reject) => { probe.close(err => err ? reject(err) : done()) })
+  }
+
+  // If a subsequent probe fails to bind, already-bound sockets are still closed in finally.
+  let closedFirst = false
+  let calls = 0
+  const failingHelpers = runInNewContext(
+    `${portHelpersSource}\n({ freePorts })`,
+    {
+      createServer() {
+        calls += 1
+        if (calls === 1) {
+          return {
+            once() {},
+            listen(_port, _host, done) { done() },
+            address() { return { port: 41001 } },
+            close(cb) { closedFirst = true; cb() },
+          }
+        }
+        return {
+          once(ev, fn) { if (ev === 'error') this._onErr = fn },
+          listen() { this._onErr(new Error('synthetic listen failure')) },
+          address() { return null },
+          close(cb) { cb() },
+        }
+      },
+      fetch: async () => { throw new Error('unused') },
+      sleep,
+      Date,
+    },
+  )
+  await assert.rejects(() => failingHelpers.freePorts(2), /synthetic listen failure/u)
+  assert.equal(closedFirst, true, 'first probe server must be closed when a later listen fails')
+
+  // Bind-failure watcher detects both Chromium DevTools and Node inspector EADDRINUSE across chunk splits.
+  const cdpWatcher = createBindFailureWatcher()
+  cdpWatcher.push('[3013:1219/190749:ERROR:net/socket/socket_posix.cc:175] bind() failed: Address already in use (98)\n')
+  assert.equal(cdpWatcher.matched(), null)
+  cdpWatcher.push('Cannot start http server ')
+  assert.equal(cdpWatcher.matched(), null)
+  cdpWatcher.push('for devtools.\n')
+  assert.equal(await cdpWatcher.promise, 'Cannot start http server for devtools.')
+
+  const inspectWatcher = createBindFailureWatcher()
+  inspectWatcher.push('Starting inspector on 127.0.0.1:42481 ')
+  inspectWatcher.push('failed: address already in use\n')
+  assert.equal(await inspectWatcher.promise, 'Starting inspector on 127.0.0.1:42481 failed: address already in use')
+
+  const quietWatcher = createBindFailureWatcher()
+  quietWatcher.push('Debugger listening on ws://127.0.0.1:42481/abc\nDS Bot: start window shown\n')
+  assert.equal(quietWatcher.matched(), null)
+
+  // appPage aborts immediately when signal fires instead of waiting out the 120s deadline.
+  const abortController = new AbortController()
+  const startedAt = Date.now()
+  setTimeout(() => abortController.abort(new Error('debug port bind failed')), 30)
+  await assert.rejects(
+    () => appPage(1, Date.now() + 120_000, false, abortController.signal),
+    /debug port bind failed/u,
+  )
+  assert.ok(Date.now() - startedAt < 5000, 'appPage must abort immediately rather than polling until deadline')
 })

@@ -105,20 +105,27 @@ if (!existsSync(executable)) {
 }
 
 const work = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), 'ds-bot-packed-')))
-mkdirSync(join(work, 'home'))
-mkdirSync(join(work, 'shell'))
-// CDP cannot answer the native first-close dialog. The notice has its own tests; this check
-// exercises hiding and reopening a window after the user has acknowledged it.
-writeFileSync(join(work, 'shell', 'tray-close-acknowledged'), '')
+function resetAppWorkDirs() {
+  rmSync(join(work, 'home'), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  rmSync(join(work, 'shell'), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  mkdirSync(join(work, 'home'), { recursive: true })
+  mkdirSync(join(work, 'shell'), { recursive: true })
+  // CDP cannot answer the native first-close dialog. The notice has its own tests; this check
+  // exercises hiding and reopening a window after the user has acknowledged it.
+  writeFileSync(join(work, 'shell', 'tray-close-acknowledged'), '')
+}
+resetAppWorkDirs()
 const children = []
 
+function stopChild(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  // On Windows a plain kill ends only the main process; /T takes the Host and Electron's helpers along.
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+  else child.kill()
+}
+
 function stopChildren() {
-  for (const child of children) {
-    if (child.exitCode !== null || child.signalCode !== null) continue
-    // On Windows a plain kill ends only the main process; /T takes the Host and Electron's helpers along.
-    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
-    else child.kill()
-  }
+  for (const child of children) stopChild(child)
 }
 
 // An app that hangs, for example behind its error box, must not hold up CI.
@@ -330,28 +337,70 @@ function startMock() {
   })
 }
 
-// Let the OS avoid occupied and reserved ports instead of guessing a fixed range.
-async function freePort() {
-  const server = createServer()
-  await new Promise((done, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', done)
-  })
-  const { port } = server.address()
-  await new Promise((done, reject) => { server.close(error => error ? reject(error) : done()) })
-  return port
+// Hold every probe socket open until all ports are chosen so adjacent calls never collide.
+async function freePorts(count = 1) {
+  const servers = []
+  const ports = []
+  try {
+    for (let i = 0; i < count; i++) {
+      const server = createServer()
+      await new Promise((done, reject) => {
+        server.once('error', reject)
+        server.listen(0, '127.0.0.1', done)
+      })
+      servers.push(server)
+      ports.push(server.address().port)
+    }
+    return ports
+  } finally {
+    await Promise.all(servers.map(server => new Promise(done => { server.close(() => done()) })))
+  }
 }
 
-async function appPage(port, deadline, main = false) {
+async function freePort() {
+  return (await freePorts(1))[0]
+}
+
+const DEBUG_PORT_BIND_FAILURE = /Cannot start http server for devtools\.|Starting inspector on 127\.0\.0\.1:\d+ failed: address already in use/iu
+
+function createBindFailureWatcher() {
+  let tail = ''
+  let matched = null
+  let onFailure = null
+  const promise = new Promise((done) => { onFailure = done })
+  return {
+    promise,
+    matched: () => matched,
+    push(chunk) {
+      if (matched !== null) return
+      const text = tail + chunk
+      const hit = DEBUG_PORT_BIND_FAILURE.exec(text)
+      if (hit) {
+        matched = hit[0]
+        onFailure(matched)
+        return
+      }
+      tail = text.slice(-256)
+    },
+  }
+}
+
+async function appPage(port, deadline, main = false, signal = undefined) {
   while (Date.now() < deadline) {
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted waiting for the app window')
     try {
-      const targets = await (await fetch(`http://127.0.0.1:${String(port)}/json/list`)).json()
+      const targets = await (await fetch(`http://127.0.0.1:${String(port)}/json/list`, { signal })).json()
       const page = targets.find(target => main ? target.type === 'node' : target.type === 'page' && /^http:\/\/127\.0\.0\.1:\d+\//u.test(target.url))
       if (page) return page
     } catch {
+      if (signal?.aborted) throw signal.reason ?? new Error('aborted waiting for the app window')
       // The debugging port is not listening yet.
     }
-    await sleep(500)
+    try {
+      await sleep(500, undefined, { signal })
+    } catch {
+      if (signal?.aborted) throw signal.reason ?? new Error('aborted waiting for the app window')
+    }
   }
   throw new Error('the app window did not appear')
 }
@@ -667,8 +716,6 @@ try {
   checkPlaywright(packedApp)
   if (process.platform === 'win32') checkComputerUse(packedApp)
   const modelUrl = await startMock()
-  const port = await freePort()
-  const mainPort = await freePort()
   // A terminal inside an Electron-based editor may set ELECTRON_RUN_AS_NODE, which turns the app into plain Node.
   const { ELECTRON_RUN_AS_NODE: _runAsNode, ...env } = process.env
   Object.assign(env, {
@@ -678,13 +725,63 @@ try {
   })
   // Never touch the host macOS login keychain with an ad-hoc temporary copy of DS Bot.app.
   const macArgs = mockKeychainArgs()
-  const app = spawn(packedApp, [...macArgs, `--remote-debugging-port=${String(port)}`, `--inspect=127.0.0.1:${String(mainPort)}`], { stdio: 'inherit', env })
-  children.push(app)
-  const exited = new Promise((done) => { app.once('exit', (code, signal) => { done({ code, signal }) }) })
-  const cdp = devtools((await appPage(port, Date.now() + 120_000)).webSocketDebuggerUrl, problems)
-  await cdp.opened
-  const main = devtools((await appPage(mainPort, Date.now() + 30_000, true)).webSocketDebuggerUrl, problems)
-  await main.opened
+  const MAX_LAUNCH_ATTEMPTS = 3
+  let port, mainPort, app, exited, cdp, main
+  for (let attempt = 1; attempt <= MAX_LAUNCH_ATTEMPTS; attempt++) {
+    ;[port, mainPort] = await freePorts(2)
+    const attachAbort = new AbortController()
+    const bindWatcher = createBindFailureWatcher()
+    let retryReason = null
+    let attached = false
+    const attachError = new Promise((_, reject) => {
+      attachAbort.signal.addEventListener('abort', () => {
+        reject(attachAbort.signal.reason ?? new Error('aborted waiting for debug port'))
+      }, { once: true })
+    })
+    attachError.catch(() => {})
+    bindWatcher.promise.then((reason) => {
+      retryReason = reason
+      attachAbort.abort(new Error(`debug port bind failed: ${reason}`))
+    })
+    app = spawn(packedApp, [...macArgs, `--remote-debugging-port=${String(port)}`, `--inspect=127.0.0.1:${String(mainPort)}`], {
+      stdio: ['ignore', 'inherit', 'pipe'],
+      env,
+    })
+    app.stderr.on('data', (chunk) => {
+      process.stderr.write(chunk)
+      if (!attached) bindWatcher.push(chunk.toString('utf8'))
+    })
+    children.push(app)
+    exited = new Promise((done) => { app.once('exit', (code, signal) => { done({ code, signal }) }) })
+    try {
+      const pageTarget = await appPage(port, Date.now() + 120_000, false, attachAbort.signal)
+      cdp = devtools(pageTarget.webSocketDebuggerUrl, problems)
+      cdp.opened.catch(() => {})
+      await Promise.race([cdp.opened, attachError])
+      const mainTarget = await appPage(mainPort, Date.now() + 30_000, true, attachAbort.signal)
+      main = devtools(mainTarget.webSocketDebuggerUrl, problems)
+      main.opened.catch(() => {})
+      await Promise.race([main.opened, attachError])
+      attached = true
+      break
+    } catch (error) {
+      try { cdp?.close() } catch {}
+      try { main?.close() } catch {}
+      cdp = undefined
+      main = undefined
+      const collision = retryReason ?? bindWatcher.matched()
+      if (collision === null || attempt >= MAX_LAUNCH_ATTEMPTS) throw error
+      console.warn(`check-packed: retrying launch (${String(attempt)}/${String(MAX_LAUNCH_ATTEMPTS)}) after debug port collision: ${collision}`)
+      stopChild(app)
+      const stopped = await Promise.race([exited, sleep(5000).then(() => undefined)])
+      if (stopped === undefined && process.platform !== 'win32') {
+        try { app.kill('SIGKILL') } catch {}
+        await Promise.race([exited, sleep(2000)])
+      }
+      problems.length = 0
+      resetAppWorkDirs()
+    }
+  }
   const windowState = async expression => {
     const answer = await main.call('Runtime.evaluate', {
       expression: `(() => { const { app, BrowserWindow } = process.getBuiltinModule('module').createRequire(process.execPath)('electron'); const win = BrowserWindow.getAllWindows()[0]; return ${expression} })()`,
