@@ -449,3 +449,339 @@ test('freePorts holds probe sockets simultaneously so debug ports never self-col
   )
   assert.ok(Date.now() - startedAt < 5000, 'appPage must abort immediately rather than polling until deadline')
 })
+
+test('verifyEndpointOwnership rejects foreign inspector PID, foreign/missing host-port, unmatched windows, and late stderr bind failures', async (t) => {
+  const ownershipSource = source.slice(
+    source.indexOf('function devtools('),
+    source.indexOf('\n// material.css and macos.css'),
+  )
+  const loadHelpers = (overrides = {}) => runInNewContext(
+    `${ownershipSource}\n({ devtools, createCollisionError, originOf, readHostPortFile, evaluateInspectorPid, readMainWindowUrls, verifyEndpointOwnership })`,
+    {
+      WebSocket: class UnusedWebSocket {},
+      URL,
+      readFileSync,
+      sleep,
+      Date,
+      setTimeout,
+      clearTimeout,
+      ...overrides,
+    },
+  )
+  const { evaluateInspectorPid, readMainWindowUrls, verifyEndpointOwnership } = loadHelpers()
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-check-packed-owner-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  const hostPortFile = join(dir, 'host-port.json')
+
+  // evaluateInspectorPid & readMainWindowUrls unpack inspector responses and surface exceptions.
+  assert.equal(await evaluateInspectorPid({ call: async () => ({ result: { value: 4242 } }) }), 4242)
+  await assert.rejects(
+    () => evaluateInspectorPid({ call: async () => ({ exceptionDetails: { text: 'boom' } }) }),
+    /boom/u,
+  )
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await readMainWindowUrls({ call: async () => ({ result: { value: ['http://127.0.0.1:45555/'] } }) }))),
+    ['http://127.0.0.1:45555/'],
+  )
+
+  // 1. Foreign main inspector PID -> retryable collision without touching windows.
+  let readWindowsCalled = false
+  await assert.rejects(
+    () => verifyEndpointOwnership({
+      expectedPid: 1001,
+      pageUrl: 'http://127.0.0.1:45555/',
+      hostPortFile,
+      readPid: async () => 2002,
+      readWindowUrls: async () => { readWindowsCalled = true; return [] },
+      getBindFailure: () => null,
+    }),
+    err => err?.retryableCollision === true && /pid mismatch/u.test(err.message),
+  )
+  assert.equal(readWindowsCalled, false)
+
+  // 2. Renderer target appeared before this attempt wrote host-port.json -> retryable collision.
+  await assert.rejects(
+    () => verifyEndpointOwnership({
+      expectedPid: 1001,
+      pageUrl: 'http://127.0.0.1:45555/',
+      hostPortFile,
+      readPid: async () => 1001,
+      readWindowUrls: async () => ['http://127.0.0.1:45555/'],
+      getBindFailure: () => null,
+    }),
+    err => err?.retryableCollision === true && /before this attempt wrote host-port\.json/u.test(err.message),
+  )
+
+  // 3. host-port.json port does not match renderer target origin -> retryable collision.
+  writeFileSync(hostPortFile, JSON.stringify({ port: 46666 }) + '\n')
+  await assert.rejects(
+    () => verifyEndpointOwnership({
+      expectedPid: 1001,
+      pageUrl: 'http://127.0.0.1:45555/',
+      hostPortFile,
+      readPid: async () => 1001,
+      readWindowUrls: async () => ['http://127.0.0.1:46666/'],
+      getBindFailure: () => null,
+    }),
+    err => err?.retryableCollision === true && /origin mismatch/u.test(err.message),
+  )
+
+  // 4. Main BrowserWindow URLs never match expectedOrigin -> retryable collision after brief poll.
+  await assert.rejects(
+    () => verifyEndpointOwnership({
+      expectedPid: 1001,
+      pageUrl: 'http://127.0.0.1:46666/',
+      hostPortFile,
+      readPid: async () => 1001,
+      readWindowUrls: async () => ['file:///start.html'],
+      getBindFailure: () => null,
+      windowMatchTimeoutMs: 60,
+      pollIntervalMs: 15,
+    }),
+    err => err?.retryableCollision === true && /did not match renderer origin/u.test(err.message),
+  )
+
+  // 5. Late stderr bind failure arriving mid-verification rejects as retryable collision.
+  let bindFailure = null
+  let windowPolls = 0
+  await assert.rejects(
+    () => verifyEndpointOwnership({
+      expectedPid: 1001,
+      pageUrl: 'http://127.0.0.1:46666/',
+      hostPortFile,
+      readPid: async () => 1001,
+      readWindowUrls: async () => {
+        windowPolls += 1
+        if (windowPolls === 1) bindFailure = 'Cannot start http server for devtools.'
+        return ['http://127.0.0.1:46666/']
+      },
+      getBindFailure: () => bindFailure,
+    }),
+    err => err?.retryableCollision === true && /Cannot start http server for devtools\./u.test(err.message),
+  )
+
+  // 6. Invalid child pid fails without being misclassified as a retryable port collision.
+  await assert.rejects(
+    () => verifyEndpointOwnership({
+      expectedPid: undefined,
+      pageUrl: 'http://127.0.0.1:46666/',
+      hostPortFile,
+      readPid: async () => 1001,
+      readWindowUrls: async () => ['http://127.0.0.1:46666/'],
+      getBindFailure: () => null,
+    }),
+    err => err?.retryableCollision !== true && /invalid child pid/u.test(err.message),
+  )
+
+  // 7. Signal abort interrupts slow window polling immediately instead of waiting out the timeout.
+  const verifyAbort = new AbortController()
+  setTimeout(() => verifyAbort.abort(new Error('late bind failure abort')), 25)
+  const abortStart = Date.now()
+  await assert.rejects(
+    () => verifyEndpointOwnership({
+      expectedPid: 1001,
+      pageUrl: 'http://127.0.0.1:46666/',
+      hostPortFile,
+      readPid: async () => 1001,
+      readWindowUrls: async () => ['file:///start.html'],
+      getBindFailure: () => null,
+      signal: verifyAbort.signal,
+      windowMatchTimeoutMs: 5_000,
+      pollIntervalMs: 500,
+    }),
+    /late bind failure abort/u,
+  )
+  assert.ok(Date.now() - abortStart < 1000, 'verifyEndpointOwnership must abort immediately when signal fires')
+
+  // 8. Healthy attempt: PID matches, host-port matches, and BrowserWindow commits on second poll.
+  let commitChecks = 0
+  await verifyEndpointOwnership({
+    expectedPid: 1001,
+    pageUrl: 'http://127.0.0.1:46666/team?token=abc',
+    hostPortFile,
+    readPid: async () => 1001,
+    readWindowUrls: async () => {
+      commitChecks += 1
+      return commitChecks === 1 ? ['file:///start.html'] : ['file:///start.html', 'http://127.0.0.1:46666/']
+    },
+    getBindFailure: () => null,
+    windowMatchTimeoutMs: 500,
+    pollIntervalMs: 10,
+  })
+  assert.equal(commitChecks, 2)
+
+  // Source contract: stderr bind-failure watcher is never gated off on `!attached`, and final
+  // bind-failure check runs right before accepting the attempt and breaking out of retries.
+  assert.doesNotMatch(source, /if\s*\(\s*!attached\s*\)\s*bindWatcher\.push/u)
+  assert.match(source, /app\.stderr\.on\('data'[\s\S]*?bindWatcher\.push\(chunk\.toString\('utf8'\)\)/u)
+  const finalCheckIdx = source.indexOf('const finalBindFailure = retryReason ?? bindWatcher.matched()')
+  const assignProblemsIdx = source.indexOf('problems = attemptProblems')
+  assert.ok(finalCheckIdx > 0 && assignProblemsIdx > finalCheckIdx)
+})
+
+test('devtools close removes message listener, rejects pending calls, and keeps attempt problems isolated', async () => {
+  const devtoolsSource = source.slice(
+    source.indexOf('function devtools('),
+    source.indexOf('\nfunction createCollisionError('),
+  )
+  const createdSockets = []
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url
+      this.listeners = new Map()
+      this.removed = []
+      this.closed = false
+      this.sent = []
+      createdSockets.push(this)
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? []
+      list.push(fn)
+      this.listeners.set(type, list)
+    }
+    removeEventListener(type, fn) {
+      this.removed.push([type, fn])
+      const list = this.listeners.get(type) ?? []
+      this.listeners.set(type, list.filter(item => item !== fn))
+    }
+    send(payload) {
+      this.sent.push(payload)
+    }
+    close() {
+      this.closed = true
+    }
+    emit(type, event) {
+      for (const fn of (this.listeners.get(type) ?? []).slice()) fn(event)
+    }
+  }
+  const devtools = runInNewContext(`${devtoolsSource}\ndevtools`, {
+    WebSocket: FakeWebSocket,
+    setTimeout,
+    clearTimeout,
+  })
+
+  const attempt1Problems = []
+  const client1 = devtools('ws://127.0.0.1:41001/page', attempt1Problems)
+  const socket1 = createdSockets[0]
+  const registeredMessageListener = socket1.listeners.get('message')?.[0]
+  assert.equal(typeof registeredMessageListener, 'function')
+
+  socket1.emit('open', {})
+  await client1.opened
+  socket1.emit('message', {
+    data: JSON.stringify({
+      method: 'Runtime.consoleAPICalled',
+      params: { type: 'error', args: [{ value: 'attempt-1 error' }] },
+    }),
+  })
+  assert.deepEqual(attempt1Problems, ['console.error: attempt-1 error'])
+
+  const pendingCall = client1.call('Runtime.evaluate', { expression: '1' })
+  client1.close()
+  assert.equal(socket1.closed, true)
+  assert.equal(socket1.removed.some(([type, fn]) => type === 'message' && fn === registeredMessageListener), true)
+  assert.equal(socket1.listeners.get('message')?.length ?? 0, 0)
+  await assert.rejects(() => pendingCall, /devtools socket closed/u)
+  await assert.rejects(() => client1.call('Runtime.evaluate', { expression: '2' }), /devtools socket closed/u)
+
+  // Even if a queued closing-handshake frame still invokes the original listener directly,
+  // closed state prevents mutating diagnostics, and attempt 2 uses its own fresh array.
+  registeredMessageListener({
+    data: JSON.stringify({
+      method: 'Log.entryAdded',
+      params: { entry: { level: 'error', text: 'late frame after close' } },
+    }),
+  })
+  assert.deepEqual(attempt1Problems, ['console.error: attempt-1 error'])
+
+  const attempt2Problems = []
+  const client2 = devtools('ws://127.0.0.1:41002/page', attempt2Problems)
+  createdSockets[1].emit('open', {})
+  await client2.opened
+  assert.deepEqual(attempt2Problems, [])
+  client2.close()
+
+  // Source contract: retry loop uses per-attempt array instead of mutating a shared array.
+  assert.doesNotMatch(source, /problems\.length\s*=\s*0/u)
+  assert.match(source, /const attemptProblems = \[\]/u)
+})
+
+test('stopChild signals the POSIX process group first with ESRCH fallback, preserves Windows taskkill, and spawns app detached on non-Windows', () => {
+  const stopSource = source.slice(
+    source.indexOf('function stopChild('),
+    source.indexOf('\nfunction stopChildren()'),
+  )
+  const loadStop = ({ platform, killImpl, spawnSyncImpl }) => runInNewContext(
+    `${stopSource}\n({ stopChild, isProcessGroupAlive })`,
+    {
+      process: { platform, kill: killImpl },
+      spawnSync: spawnSyncImpl,
+    },
+  )
+
+  // POSIX: signals process group (-pid) first and skips child.kill when group signal succeeds.
+  const posixGroupCalls = []
+  const childKills = []
+  const posix = loadStop({
+    platform: 'linux',
+    killImpl: (pid, sig) => { posixGroupCalls.push([pid, sig]) },
+    spawnSyncImpl: () => { throw new Error('taskkill must not run on POSIX') },
+  })
+  posix.stopChild({ pid: 4242, exitCode: null, signalCode: null, kill: sig => childKills.push(sig) })
+  assert.deepEqual(posixGroupCalls, [[-4242, 'SIGTERM']])
+  assert.deepEqual(childKills, [])
+
+  // POSIX SIGKILL fallback passes SIGKILL to the whole process group.
+  posix.stopChild({ pid: 4242, exitCode: null, signalCode: null, kill: sig => childKills.push(sig) }, 'SIGKILL')
+  assert.deepEqual(posixGroupCalls, [[-4242, 'SIGTERM'], [-4242, 'SIGKILL']])
+  assert.deepEqual(childKills, [])
+
+  // POSIX ESRCH fallback (e.g. non-detached child like mock) falls back to child.kill(signal).
+  const fallbackKills = []
+  const posixFallback = loadStop({
+    platform: 'darwin',
+    killImpl: () => { const err = new Error('no such process'); err.code = 'ESRCH'; throw err },
+    spawnSyncImpl: () => { throw new Error('taskkill must not run on POSIX') },
+  })
+  posixFallback.stopChild({ pid: 5151, exitCode: null, signalCode: null, kill: sig => fallbackKills.push(sig) })
+  assert.deepEqual(fallbackKills, ['SIGTERM'])
+  assert.equal(posixFallback.isProcessGroupAlive(5151), false)
+
+  // Already-exited child is a no-op (prevents signaling stale PIDs).
+  let touched = false
+  const posixNoop = loadStop({
+    platform: 'linux',
+    killImpl: () => { touched = true },
+    spawnSyncImpl: () => { touched = true },
+  })
+  posixNoop.stopChild({ pid: 6161, exitCode: 0, signalCode: null, kill: () => { touched = true } })
+  posixNoop.stopChild({ pid: 6162, exitCode: null, signalCode: 'SIGTERM', kill: () => { touched = true } })
+  assert.equal(touched, false)
+
+  // isProcessGroupAlive reports true when kill(-pid, 0) succeeds or returns EPERM.
+  assert.equal(posix.isProcessGroupAlive(4242), true)
+  const posixEperm = loadStop({
+    platform: 'linux',
+    killImpl: () => { const err = new Error('operation not permitted'); err.code = 'EPERM'; throw err },
+    spawnSyncImpl: () => {},
+  })
+  assert.equal(posixEperm.isProcessGroupAlive(4242), true)
+
+  // Windows preserves taskkill /T /F tree kill and skips POSIX process.kill.
+  const winCalls = []
+  const win = loadStop({
+    platform: 'win32',
+    killImpl: () => { throw new Error('process.kill must not run on win32') },
+    spawnSyncImpl: (cmd, args, opts) => { winCalls.push([cmd, args, opts]) },
+  })
+  win.stopChild({ pid: 7272, exitCode: null, signalCode: null, kill: () => {} })
+  assert.deepEqual(JSON.parse(JSON.stringify(winCalls)), [['taskkill', ['/pid', '7272', '/T', '/F'], { stdio: 'ignore' }]])
+  assert.equal(win.isProcessGroupAlive(7272), false)
+
+  // Source contract: both packedApp spawns pass detached on non-Windows and retry uses stopChild(..., 'SIGKILL').
+  const detachedMatches = [...source.matchAll(/detached:\s*process\.platform\s*!==\s*'win32'/gu)]
+  assert.equal(detachedMatches.length, 2)
+  assert.match(source, /stopChild\(app,\s*'SIGKILL'\)/u)
+  assert.doesNotMatch(source, /app\.kill\('SIGKILL'\)/u)
+})
